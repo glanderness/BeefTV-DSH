@@ -26,7 +26,7 @@ if (withRuntime) {
 const target = join(release, name)
 execFileSync('tar', ['-czf', target, '--no-mac-metadata', '-s', ',^,package/,S', '--', 'package.json', ...filesToPack], { cwd: root, stdio: 'inherit' })
 const entries = execFileSync('tar', ['-tzf', target], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 }).trim().split('\n')
-const requiredEntries = ['package/host.js', 'package/client.js', 'package/platform-app.js', 'package/runtime-store.js', 'package/runtime-verify.js']
+const requiredEntries = ['package/host.js', 'package/client.js', 'package/platform-app.js', 'package/runtime-store.js', 'package/runtime-verify.js', 'package/tool-policy.js']
 if (requiredEntries.some(entry => !entries.includes(entry))) {
   throw new Error('Required plugin entry files are missing from release archive')
 }
