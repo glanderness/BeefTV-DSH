@@ -10,7 +10,7 @@
         "react-dom": "19.2.7",
       },
       "peerDependencies": {
-        "@deepseek-ai/dsh-mcp-client": "^0.2.2-rc.1",
+        "@deepseek-ai/dsh-mcp-client": "*",
       },
     },
   },

@@ -13,14 +13,26 @@ const beeftvCallTool = mcpOperationName('beeftv.call')
 const legacyBusinessCallTool = mcpOperationName('business.call')
 const discoverTools = new Set([beeftvDiscoverTool, legacyBusinessListTool])
 
-// 与 Go backend/internal/operations/ecosystem_approval.go 的 IsEcosystemApprovalOp 保持一一对应。
+// 与 Go backend/internal/operations/ecosystem_approval.go 的 IsEcosystemApprovalOp 保持一一对应
+// （条件审批操作 workspace.settings.update、workspace.cloud_sync.{push,pull,preferences} 另有专门判定函数）。
 export const ecosystemApprovalOps = new Set([
   'workspace.channel.upsert',
   'workspace.web_search.configure',
+  'workspace.storage.cleanup',
+  'workspace.cloud_sync.restore',
+  'workspace.cloud_sync.remove',
+  'workspace.cloud_sync.purge_trash',
+  'workspace.cloud_sync.set_space',
   'plugin.protocol.install',
   'plugin.install',
   'skill.market.install',
   'skill.github.install',
+])
+
+const conditionalCloudSyncApprovalOps = new Set([
+  'workspace.cloud_sync.push',
+  'workspace.cloud_sync.pull',
+  'workspace.cloud_sync.preferences',
 ])
 
 const estimateOnlyExemptOps = new Set(['canvas.media.upscale', 'canvas.video.smart_erase'])
@@ -29,6 +41,7 @@ const knownPaidGenerationOps = new Set([
   'canvas.generation.regenerate',
   'canvas.media.upscale',
   'canvas.video.smart_erase',
+  'director.prop.generate_3d',
 ])
 // submit / regenerate / upscale / smart_erase 会创建付费异步任务，canvas.timeline.render / deliver 会创建异步渲染任务；
 // 提交成功后都要等结果并唤醒。
@@ -51,6 +64,7 @@ export const nonCanvasMutatingOps = new Set([
   'canvas.project.export',
   'canvas.timeline.render',
   'file.export',
+  'workspace.settings.update',
 ])
 const gatewayWrapperKeys = new Map(
   ['tool', 'args', 'body', 'path', 'query', 'filePath', 'file', 'operationId'].map(key => [key.toLowerCase(), key]),
@@ -59,8 +73,43 @@ const ecosystemArgKeys = new Map(
   [
     'id', 'name', 'baseUrl', 'apiFormat', 'models', 'apiKey', 'secretKey', 'customHeaders', 'headers',
     'mode', 'provider', 'clearApiKey', 'manifest', 'source', 'registry', 'skillId', 'releaseId', 'url', 'ref', 'tag',
+    'autoDownloadDirectory', 'autoDownloadEnabled', 'networkProxyMode', 'localWhisperBaseUrl',
+    'categories', 'canvasId', 'teamId', 'forceOverwrite', 'revision', 'action', 'summary', 'autoResolve',
   ].map(key => [key.toLowerCase(), key]),
 )
+function workspaceSettingsRequiresApproval(args) {
+  if (!isPlainObject(args)) return false
+  for (const [key, value] of Object.entries(args)) {
+    const lower = key.toLowerCase()
+    if (lower !== 'autodownloaddirectory' && lower !== 'networkproxymode' && lower !== 'localwhisperbaseurl') continue
+    if (typeof value === 'string') {
+      if (value.trim()) return true
+    } else if (value !== null && value !== undefined) {
+      return true
+    }
+  }
+  return false
+}
+// 与 Go backend/internal/operations/cloud_sync.go 的 cloudSyncOpRequiresApproval 保持一致；
+// DSH 侧不持有当前活跃团队空间状态，因此 push 在未显式指定 teamId: "personal" 时按 fail-closed 请求审批。
+function cloudSyncRequiresApproval(opId, args) {
+  if (!isPlainObject(args)) return true
+  if (hasNonCanonicalKey(args, ecosystemArgKeys)) return true
+  switch (opId) {
+    case 'workspace.cloud_sync.push': {
+      const teamId = typeof args.teamId === 'string' ? args.teamId.trim().toLowerCase() : ''
+      return teamId !== 'personal'
+    }
+    case 'workspace.cloud_sync.pull':
+      return args.forceOverwrite === true || (args.forceOverwrite !== undefined && args.forceOverwrite !== false)
+    case 'workspace.cloud_sync.preferences': {
+      const action = typeof args.action === 'string' ? args.action.trim().toLowerCase() : ''
+      return action !== 'push'
+    }
+    default:
+      return true
+  }
+}
 function hasNonCanonicalKey(obj, canonicalLowerMap) {
   if (!isPlainObject(obj)) return false
   for (const key of Object.keys(obj)) {
@@ -71,6 +120,7 @@ function hasNonCanonicalKey(obj, canonicalLowerMap) {
 }
 const knownOpIds = [
   'canvas.create',
+  'canvas.group_template.manage',
   'canvas.generation.propose',
   'canvas.generation.submit',
   'canvas.generation.regenerate',
@@ -78,8 +128,12 @@ const knownOpIds = [
   'canvas.timeline.deliver',
   'canvas.media.upscale',
   'canvas.video.smart_erase',
+  'director.prop.generate_3d',
   'media.review',
+  'media.analyze_facts',
   'media.transcribe',
+  'workspace.settings.update',
+  ...conditionalCloudSyncApprovalOps,
   ...ecosystemApprovalOps,
 ]
 const knownOpIdByToolName = new Map(knownOpIds.map(id => [mcpOperationName(id), id]))
@@ -105,17 +159,19 @@ export function resolveEffectiveCall(name, args) {
   if (baseName === beeftvCallTool || baseName === legacyBusinessCallTool) {
     const gateway = baseName === beeftvCallTool ? 'beeftv.call' : 'business.call'
     const ambiguousWrapper = hasNonCanonicalKey(rawArgs, gatewayWrapperKeys)
-    const targetId = typeof rawArgs.tool === 'string' ? rawArgs.tool.trim() : ''
-    if (!targetId) {
+    const rawTargetId = typeof rawArgs.tool === 'string' ? rawArgs.tool.trim() : ''
+    if (!rawTargetId) {
       return { isBeefTV: true, gateway, baseName, targetId: '', effectiveTool: '', isDiscover: false, isBusiness: gateway === 'business.call', missingTarget: true, ambiguousWrapper, args: {}, rawArgs }
     }
-    const isBusiness = gateway === 'business.call' || targetId.startsWith('business_')
+    const isBusiness = gateway === 'business.call' || rawTargetId.startsWith('business_')
+    const effectiveTool = mcpOperationName(rawTargetId)
+    const targetId = isBusiness ? rawTargetId : (knownOpIdByToolName.get(effectiveTool) || rawTargetId)
     // 与 Go mcp_gateway.go 一致：kind=op 只从 args 取参（不从 body 读 estimateOnly 等开关），kind=business 从 body 取 JSON 载荷。
     const effectiveArgs = isBusiness
       ? (isPlainObject(rawArgs.body) ? rawArgs.body : {})
       : (isPlainObject(rawArgs.args) ? rawArgs.args : {})
     return {
-      isBeefTV: true, gateway, baseName, targetId, effectiveTool: mcpOperationName(targetId),
+      isBeefTV: true, gateway, baseName, targetId, effectiveTool,
       isDiscover: false, isBusiness, missingTarget: false, ambiguousWrapper, args: effectiveArgs, rawArgs,
     }
   }
@@ -156,17 +212,21 @@ export function isWorkspaceScopedOp(opId) {
 export function resolveCatalogEntry(effective, businessTools = [], operations) {
   const catalog = Array.isArray(operations) ? operations : []
   const businesses = Array.isArray(businessTools) ? businessTools : []
+  const matchesTarget = (item) => {
+    if (typeof item?.id !== 'string' || !item.id) return false
+    return item.id === effective.targetId || item.id.replace(/\./g, '_') === effective.targetId
+  }
   if (effective.gateway === 'beeftv.call') {
     if (effective.missingTarget) return { kind: 'missing', opId: '', op: undefined, business: undefined }
-    const op = catalog.find(item => item?.id === effective.targetId)
+    const op = catalog.find(matchesTarget)
     if (op) return { kind: 'op', opId: op.id, op, business: undefined }
-    const business = businesses.find(item => item?.id === effective.targetId)
+    const business = businesses.find(matchesTarget)
     if (business) return { kind: 'business', opId: business.id, op: undefined, business }
     return { kind: 'unknown', opId: effective.targetId, op: undefined, business: undefined }
   }
   if (effective.gateway === 'business.call') {
     if (effective.missingTarget) return { kind: 'missing', opId: '', op: undefined, business: undefined }
-    const business = businesses.find(item => item?.id === effective.targetId)
+    const business = businesses.find(matchesTarget)
     if (business) return { kind: 'business', opId: business.id, op: undefined, business }
     return { kind: 'unknown', opId: effective.targetId, op: undefined, business: undefined }
   }
@@ -198,6 +258,7 @@ export function unsafeOperation(name, operations = [], args) {
   const entry = resolveCatalogEntry(effective, [], operations)
   const opId = entry.op?.id || effective.targetId
   if (opId === 'media.review') return entry.op || { id: 'media.review', readOnly: true, replay: 'unsafe' }
+  if (opId === 'media.analyze_facts') return entry.op || { id: 'media.analyze_facts', readOnly: true, replay: 'unsafe' }
   if (opId === 'media.transcribe') {
     return hasNonEmptyModel(effective.args)
       ? (entry.op || { id: 'media.transcribe', readOnly: true, replay: 'unsafe' })
@@ -302,6 +363,77 @@ function ecosystemApprovalReason(opId, args = {}) {
       else if (args?.clearApiKey === true) parts.push('清除 API Key')
       return `BeefTV 将修改联网搜索配置${parts.length ? `（${parts.join('，')}）` : ''}。请核对本次工作区配置变更。`
     }
+    case 'workspace.settings.update': {
+      const parts = []
+      const dir = sanitizeDisplayText(args?.autoDownloadDirectory, 80)
+      const proxy = sanitizeDisplayText(args?.networkProxyMode, 20)
+      const proxyLower = proxy.toLowerCase()
+      const rawWhisper = typeof args?.localWhisperBaseUrl === 'string' ? args.localWhisperBaseUrl.trim() : ''
+      const safeWhisper = sanitizeUrlForDisplay(rawWhisper)
+      if (dir) parts.push(`自动下载目录：${dir}`)
+      if (proxy) parts.push(proxyLower === 'direct' ? '网络代理改为直连' : proxyLower === 'system' ? '网络代理改为跟随系统' : `网络代理：${proxy}`)
+      if (rawWhisper) parts.push(safeWhisper ? `本地 Whisper 字幕服务：${safeWhisper}` : '本地 Whisper 字幕服务')
+      return `BeefTV 将修改工作区敏感设置${parts.length ? `（${parts.join('，')}）` : ''}。请核对本次工作区配置变更。`
+    }
+    case 'workspace.storage.cleanup': {
+      const categoryLabels = {
+        unused_resources: '未引用的媒体文件',
+        stale_exports: '旧的工程与时间线压缩包',
+        regenerable_caches: '缩略图与视频播放缓存',
+        temp_files: '临时与残留文件',
+      }
+      const labels = Array.isArray(args?.categories)
+        ? [...new Set(args.categories.map(item => {
+            const key = typeof item === 'string' ? item.trim() : ''
+            return categoryLabels[key] || sanitizeDisplayText(key, 40)
+          }).filter(Boolean))]
+        : []
+      return `BeefTV 将清理本地工作区可释放空间${labels.length ? `（${labels.join('、')}）` : ''}。请核对后再允许。`
+    }
+    case 'workspace.cloud_sync.push': {
+      const teamId = sanitizeDisplayText(args?.teamId, 48)
+      const canvasId = sanitizeDisplayText(args?.canvasId, 48)
+      const space = teamId ? `团队空间 ${teamId}` : '当前云同步空间'
+      const target = canvasId ? `（画布 ${canvasId}）` : ''
+      return `BeefTV 将把画布上传到${space}${target}。请核对后再允许。`
+    }
+    case 'workspace.cloud_sync.pull': {
+      const teamId = sanitizeDisplayText(args?.teamId, 48)
+      const canvasId = sanitizeDisplayText(args?.canvasId, 48)
+      const space = !teamId || teamId.toLowerCase() === 'personal' ? '云端空间' : `团队空间 ${teamId}`
+      const target = canvasId ? `（画布 ${canvasId}）` : ''
+      return `BeefTV 将从${space}强制拉取覆盖本地画布${target}（将放弃本地未上传改动）。请核对后再允许。`
+    }
+    case 'workspace.cloud_sync.restore': {
+      const teamId = sanitizeDisplayText(args?.teamId, 48)
+      const canvasId = sanitizeDisplayText(args?.canvasId, 48)
+      const revision = Number.isInteger(args?.revision) && args.revision > 0 ? ` v${args.revision}` : ''
+      const space = !teamId || teamId.toLowerCase() === 'personal' ? '云端' : `团队空间 ${teamId} `
+      const target = canvasId ? `（画布 ${canvasId}）` : ''
+      return `BeefTV 将把画布恢复到${space}历史版本${revision}${target}。请核对后再允许。`
+    }
+    case 'workspace.cloud_sync.remove': {
+      const teamId = sanitizeDisplayText(args?.teamId, 48)
+      const canvasId = sanitizeDisplayText(args?.canvasId, 48)
+      const space = !teamId || teamId.toLowerCase() === 'personal' ? '云端空间' : `团队空间 ${teamId}`
+      const target = canvasId ? `（画布 ${canvasId}）` : ''
+      return `BeefTV 将把画布从${space}移入回收站${target}（不删除本机文件）。请核对后再允许。`
+    }
+    case 'workspace.cloud_sync.purge_trash': {
+      const teamId = sanitizeDisplayText(args?.teamId, 48)
+      const space = !teamId || teamId.toLowerCase() === 'personal' ? '云端' : `团队空间 ${teamId} `
+      return `BeefTV 将立即清空${space}回收站释放空间（操作不可恢复）。请核对后再允许。`
+    }
+    case 'workspace.cloud_sync.preferences': {
+      return 'BeefTV 将从云端拉取并覆盖本机外观、画布偏好、AGENTS.md 与快捷指令。请核对后再允许。'
+    }
+    case 'workspace.cloud_sync.set_space': {
+      const rawTeamId = sanitizeDisplayText(args?.teamId, 48)
+      const isPersonal = !rawTeamId || rawTeamId.toLowerCase() === 'personal'
+      return isPersonal
+        ? 'BeefTV 将把当前工作空间与官方算力扣费池切回个人空间（后续消耗个人余额）。请核对后再允许。'
+        : `BeefTV 将把当前工作空间与官方算力扣费池切换到团队空间 ${rawTeamId}（后续官方生成消耗团队共享池）。请核对后再允许。`
+    }
     case 'plugin.protocol.install': {
       const { id, name } = parseManifestIdentity(args?.manifest)
       const label = name || id || '未命名协议插件'
@@ -357,6 +489,42 @@ function transcribeApprovalReason(args = {}) {
   return `语音转写将调用云端转写模型${model ? `（${model}）` : ''}，可能收费。请核对本次操作。`
 }
 
+const directorPropArgKeys = new Map(
+  ['propName', 'model', 'enablePbr', 'prompt', 'sourceImageNodeId', 'imageResourceId', 'position', 'scale', 'rotationY'].map(key => [key.toLowerCase(), key]),
+)
+
+function directorProp3DApprovalReason(args = {}) {
+  if (hasNonCanonicalKey(args, directorPropArgKeys)) {
+    return 'BeefTV 将调用云端混元 3D 生成道具，但参数包含非规范大小写字段，无法完整展示模型与费用档位，请核对原始参数后再允许。'
+  }
+  const hints = []
+  const propName = sanitizeDisplayText(args?.propName, 48)
+  if (propName) hints.push(`道具：${propName}`)
+  const model = sanitizeDisplayText(args?.model, 48) || 'hy-3d-3.6-flash'
+  const priceHint = model.toLowerCase() === 'hy-3d-3.6' ? '约 ¥3.00–¥9.00/次' : '约 ¥1.20–¥3.60/次'
+  hints.push(`模型：${model}（${priceHint}）`)
+  if (args?.enablePbr === true) hints.push('开启 PBR 材质')
+  return `BeefTV 将调用云端混元 3D 生成道具并挂载到导演片场（${hints.join('，')}）。请核对本次付费操作。`
+}
+
+const analyzeFactsArgKeys = new Map(
+  ['canvasId', 'nodeId', 'assetId', 'resourceId', 'expectedVersion', 'maxDurationSec', 'sceneThreshold', 'outputMode', 'targetModel', 'includeNegative', 'includeAudio', 'separateLocks', 'replacementSubject'].map(key => [key.toLowerCase(), key]),
+)
+
+function analyzeFactsApprovalReason(args = {}) {
+  if (hasNonCanonicalKey(args, analyzeFactsArgKeys)) {
+    return '视频事实提取会调用多模态模型解析画面与声音，但参数包含非规范大小写字段，无法完整展示分析范围，请核对原始参数后再允许。'
+  }
+  const hints = []
+  const maxDuration = Number(args?.maxDurationSec)
+  if (Number.isFinite(maxDuration) && maxDuration > 0) hints.push(`最长 ${Math.round(maxDuration)} 秒`)
+  const outputMode = sanitizeDisplayText(args?.outputMode, 40)
+  if (outputMode) hints.push(`输出：${outputMode}`)
+  const targetModel = sanitizeDisplayText(args?.targetModel, 48)
+  if (targetModel) hints.push(`目标模型：${targetModel}`)
+  return `视频事实提取会调用多模态模型解析画面与声音，可能收费${hints.length ? `（${hints.join('，')}）` : ''}。请核对本次操作。`
+}
+
 // Names what the review will inspect. The review has no quote, so no amount appears.
 export function reviewApprovalReason(args = {}) {
   const start = secondsLabel(args?.startMs)
@@ -364,6 +532,18 @@ export function reviewApprovalReason(args = {}) {
   const segment = start === null || end === null || Number(end) <= Number(start) ? '' : `片段：${start}–${end} 秒。`
   const model = sanitizeDisplayText(args?.model, 80)
   return `审片会调用审片模型，可能收费。${segment}${model ? `模型：${model}。` : ''}`
+}
+
+function opRequiresApproval(opId, op, effectiveArgs, generationTools, toolNameForCatalog) {
+  if (isEstimateOnlyExempt(opId, effectiveArgs)) return false
+  if (opId === 'media.transcribe') return hasNonEmptyModel(effectiveArgs)
+  if (opId === 'workspace.settings.update') return workspaceSettingsRequiresApproval(effectiveArgs)
+  if (conditionalCloudSyncApprovalOps.has(opId)) return cloudSyncRequiresApproval(opId, effectiveArgs)
+  // 已知付费生成、审片与生态写入操作按名兜底：目录漏标或旧后端缺少 submitsGeneration 字段时也不能放行。
+  if (knownPaidGenerationOps.has(opId) || ecosystemApprovalOps.has(opId)) return true
+  if (op?.submitsGeneration === true || generationTools?.names?.has(toolNameForCatalog)) return true
+  if (opId === 'media.review' || opId === 'media.analyze_facts' || (op?.readOnly === true && op?.replay === 'unsafe')) return true
+  return false
 }
 
 export function requiresGenerationApproval(name, args, businessTools = [], operations, generationTools = generationToolSet(operations)) {
@@ -385,28 +565,14 @@ export function requiresGenerationApproval(name, args, businessTools = [], opera
     if (entry.kind === 'business') {
       return !(entry.business?.readOnly === true && entry.business?.submitsGeneration === false)
     }
-    const op = entry.op
-    if (isEstimateOnlyExempt(op.id, effective.args)) return false
-    if (op.id === 'media.transcribe') return hasNonEmptyModel(effective.args)
-    if (knownPaidGenerationOps.has(op.id) || ecosystemApprovalOps.has(op.id)) return true
-    if (op.submitsGeneration === true || generationTools?.names?.has(mcpOperationName(op.id))) return true
-    if (op.id === 'media.review' || (op.readOnly === true && op.replay === 'unsafe')) return true
-    return false
+    return opRequiresApproval(entry.op.id, entry.op, effective.args, generationTools, mcpOperationName(entry.op.id))
   }
 
   if (effective.gateway === 'business.call') {
     return !(entry.business?.readOnly === true && entry.business?.submitsGeneration === false)
   }
 
-  const opId = entry.opId
-  if (isEstimateOnlyExempt(opId, effective.args)) return false
-  if (opId === 'media.transcribe') return hasNonEmptyModel(effective.args)
-  // 已知付费生成、审片与生态写入操作按名兜底：目录漏标或旧后端缺少 submitsGeneration 字段时也不能放行。
-  if (knownPaidGenerationOps.has(opId) || ecosystemApprovalOps.has(opId)) return true
-  if (unsafeOperation(name, operations, args)) return true
-  // 命中目录里 submitsGeneration 的操作（含带哈希后缀的工具名）一律审批，未来新增的付费操作也覆盖。
-  if (entry.op?.submitsGeneration === true || generationTools?.names?.has(effective.baseName)) return true
-  return false
+  return opRequiresApproval(entry.opId, entry.op, effective.args, generationTools, effective.baseName)
 }
 
 const generationUnits = { image: ['张', '图片'], video: ['段', '视频'], audio: ['段', '音频'] }
@@ -492,13 +658,21 @@ export function approvalReason(name, args, businessTools = [], quotes = new Map(
   const entry = resolveCatalogEntry(effective, businessTools, operations)
   const opId = effective.gateway === 'business.call' ? '' : (entry.op?.id || effective.targetId)
 
-  if (ecosystemApprovalOps.has(opId)) return ecosystemApprovalReason(opId, effective.args)
+  if (
+    ecosystemApprovalOps.has(opId)
+    || (opId === 'workspace.settings.update' && workspaceSettingsRequiresApproval(effective.args))
+    || (conditionalCloudSyncApprovalOps.has(opId) && cloudSyncRequiresApproval(opId, effective.args))
+  ) {
+    return ecosystemApprovalReason(opId, effective.args)
+  }
+  if (opId === 'director.prop.generate_3d') return directorProp3DApprovalReason(effective.args)
   if (opId === 'canvas.media.upscale' && !isEstimateOnlyExempt(opId, effective.args)) return upscaleApprovalReason(effective.args)
   if (opId === 'canvas.video.smart_erase' && !isEstimateOnlyExempt(opId, effective.args)) return smartEraseApprovalReason(effective.args)
 
   const unsafe = unsafeOperation(name, operations, args)
   if (unsafe) {
     if (unsafe.id === 'media.review') return reviewApprovalReason(effective.args)
+    if (unsafe.id === 'media.analyze_facts') return analyzeFactsApprovalReason(effective.args)
     if (unsafe.id === 'media.transcribe') return transcribeApprovalReason(effective.args)
     return `BeefTV 将执行只读操作 ${unsafe.id}，可能调用外部模型并产生费用。请核对本次操作。`
   }
