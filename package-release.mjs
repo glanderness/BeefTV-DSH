@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -24,8 +25,26 @@ if (withRuntime) {
 }
 
 const target = join(release, name)
-execFileSync('tar', ['-czf', target, '--no-mac-metadata', '-s', ',^,package/,S', '--', 'package.json', ...filesToPack], { cwd: root, stdio: 'inherit' })
-const entries = execFileSync('tar', ['-tzf', target], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 }).trim().split('\n')
+const stageRoot = await mkdtemp(join(tmpdir(), 'beeftv-dsh-pack-'))
+const stagePkg = join(stageRoot, 'package')
+try {
+  await mkdir(stagePkg, { recursive: true })
+  for (const rel of ['package.json', ...filesToPack]) {
+    await cp(join(root, rel), join(stagePkg, rel), { recursive: true })
+  }
+  execFileSync('tar', ['-czf', target, '-C', stageRoot, 'package'], {
+    cwd: root,
+    stdio: 'inherit',
+    env: { ...process.env, COPYFILE_DISABLE: '1' },
+  })
+} finally {
+  await rm(stageRoot, { recursive: true, force: true }).catch(() => {})
+}
+
+const entries = execFileSync('tar', ['-tzf', target], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 })
+  .trim()
+  .split('\n')
+  .map(entry => entry.replace(/^\.\//, ''))
 const requiredEntries = ['package/host.js', 'package/client.js', 'package/platform-app.js', 'package/runtime-store.js', 'package/runtime-verify.js', 'package/tool-policy.js']
 if (requiredEntries.some(entry => !entries.includes(entry))) {
   throw new Error('Required plugin entry files are missing from release archive')
